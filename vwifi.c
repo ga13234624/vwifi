@@ -1,5 +1,6 @@
 #include <linux/etherdevice.h>
 #include <linux/hashtable.h>
+#include <linux/rhashtable.h>
 #include <linux/hrtimer.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -16,6 +17,7 @@
 
 #include <linux/netlink.h>
 #include <net/sock.h>
+#include "vwifi.h"
 
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("National Cheng Kung University, Taiwan");
@@ -50,6 +52,10 @@ struct vwifi_packet {
     int datalen;
     u8 data[ETH_DATA_LEN];
     struct list_head list;
+#ifdef CONFIG_VWIFI_STANDALONE
+    struct delayed_work delay_work; 
+    struct net_device *dev;    
+#endif
 };
 
 enum vwifi_state { VWIFI_READY, VWIFI_SHUTDOWN };
@@ -68,6 +74,7 @@ struct vwifi_context {
     struct list_head ap_list;   /**< maintaining multiple AP */
     struct list_head ibss_list; /**< maintaining all ibss devices */
     char *denylist;             /**< maintaining the denylist */
+    struct rhashtable link_table;
 };
 
 static DEFINE_SPINLOCK(vif_list_lock);
@@ -209,11 +216,6 @@ MODULE_PARM_DESC(station, "Number of virtual interfaces running in STA mode.");
 /* Global context */
 static struct vwifi_context *vwifi = NULL;
 
-/* Denylist content */
-#define MAX_DENYLIST_SIZE 1024
-
-static struct sock *nl_sk = NULL;
-
 static int denylist_check(char *dest, char *source)
 {
     if (!vwifi->denylist || !*(vwifi->denylist))
@@ -239,48 +241,24 @@ static int denylist_check(char *dest, char *source)
     return 0;
 }
 
-static void denylist_load(char *dlist)
+
+
+
+#ifdef CONFIG_VWIFI_STANDALONE
+extern s32 vwifi_phy_get_rssi(const u8 *src_mac, const u8 *dst_mac);
+
+static inline s32 vwifi_get_rssi_wrapper(const u8 *src_mac, const u8 *dst_mac)
 {
-    if (!vwifi->denylist) {
-        pr_info("vwifi->denylist have to be kmalloc first\n");
-        return;
-    }
-    memset(vwifi->denylist, '\0', MAX_DENYLIST_SIZE); /* clear the denylist */
-    strncpy(vwifi->denylist, dlist, strlen(dlist));
+    return vwifi_phy_get_rssi(src_mac, dst_mac);
 }
-
-static void denylist_nl_recv(struct sk_buff *skb)
+#else
+static inline s32 vwifi_get_rssi_wrapper(const u8 *src_mac, const u8 *dst_mac)
 {
-    struct nlmsghdr *nlh; /* netlink message header */
-    int pid;
-    struct sk_buff *skb_out;
-    char *msg = "vwifi has received your denylist";
-    int msg_size = strlen(msg);
-
-    nlh = (struct nlmsghdr *) skb->data;
-
-    denylist_load((char *) nlmsg_data(nlh));
-
-    /* pid of sending process */
-    pid = nlh->nlmsg_pid;
-
-    skb_out = nlmsg_new(msg_size, 0);
-    if (!skb_out) {
-        pr_info("netlink: Failed to allocate new skb\n");
-        return;
-    }
-
-    nlh = nlmsg_put(skb_out, 0, 0, NLMSG_DONE, msg_size, 0);
-    NETLINK_CB(skb_out).dst_group = 0; /* unicast group */
-    strncpy(nlmsg_data(nlh), msg, msg_size);
-
-    if (nlmsg_unicast(nl_sk, skb_out, pid) < 0)
-        pr_info("netlink: Error while sending back to user\n");
+    return vwifi_get_current_rssi(&vwifi->link_table, src_mac, dst_mac);
 }
+#endif
 
-static struct netlink_kernel_cfg nl_config = {
-    .input = denylist_nl_recv,
-};
+
 
 /**
  * enum virtio_vqs - queues for virtio frame transmission and receivement
@@ -457,8 +435,6 @@ static inline u32 vwifi_mac_to_32(const u8 *mac)
     return h;
 }
 
-#define SIN_S3_MIN (-(1 << 12))
-#define SIN_S3_MAX (1 << 12)
 
 /* A sine approximation via a third-order approx.
  * Refer to https://www.coranac.com/2009/07/sines for details about the
@@ -470,35 +446,6 @@ static inline u32 vwifi_mac_to_32(const u8 *mac)
  * @x: seed to generate third-order sine value
  * @return: signed 32-bit integer ranging from SIN_S3_MIN to SIN_S3_MAX
  */
-static inline s32 __sin_s3(s32 x)
-{
-    /* S(x) = (x * (3 * 2^p - (x * x)/2^r)) / 2^s
-     * @n: the angle scale
-     * @A: the amplitude
-     * @p: keep the multiplication from overflowing
-     */
-    const int32_t n = 6, A = 12, p = 10, r = 2 * n - p, s = n + p + 1 - A;
-
-    x = x << (30 - n);
-
-    if ((x ^ (x << 1)) < 0)
-        x = (1 << 31) - x;
-
-    x = x >> (30 - n);
-    return (x * ((3 << p) - ((x * x) >> r))) >> s;
-}
-
-/* Generate a signed 32-bit integer by feeding the seed into __sin_s3().
- * The distribution of (seed, rand_int_smooth()) is closer to a sine function
- * when plotted.
- */
-static inline s32 rand_int_smooth(s32 low, s32 up, s32 seed)
-{
-    s32 result = __sin_s3(seed) - SIN_S3_MIN;
-    result = (result * (up - low)) / (SIN_S3_MAX - SIN_S3_MIN);
-    result += low;
-    return result;
-}
 
 /* Helper function that prepares a structure with self-defined BSS information
  * and "informs" the kernel about the "new" BSS. Most of the code is copied from
@@ -516,7 +463,9 @@ static void inform_bss(struct vwifi_vif *vif)
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0)
             .scan_width = NL80211_BSS_CHAN_WIDTH_20,
 #endif
-            .signal = DBM_TO_MBM(rand_int_smooth(-100, -30, jiffies)),
+
+            .signal = DBM_TO_MBM(vwifi_get_rssi_wrapper(vif->ndev->dev_addr, 
+                                                ap->ndev->dev_addr)),
         };
         int capability = WLAN_CAPABILITY_ESS;
 
@@ -563,7 +512,8 @@ static void ibss_inform_bss(struct vwifi_vif *vif)
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0)
             .scan_width = NL80211_BSS_CHAN_WIDTH_20,
 #endif
-            .signal = DBM_TO_MBM(rand_int_smooth(-100, -30, jiffies)),
+            .signal = DBM_TO_MBM(vwifi_get_rssi_wrapper(vif->ndev->dev_addr, 
+                                                ibss->ndev->dev_addr)),
         };
         int capability = WLAN_CAPABILITY_IBSS;
 
@@ -603,7 +553,8 @@ static void vwifi_beacon_inform_bss(struct vwifi_vif *ap,
                                     u64 tsf)
 {
     struct cfg80211_bss *bss = NULL;
-    bss_meta->signal = DBM_TO_MBM(rand_int_smooth(-100, -30, jiffies));
+    bss_meta->signal = DBM_TO_MBM(vwifi_get_rssi_wrapper(sta->ndev->dev_addr, 
+                                                ap->ndev->dev_addr));
 
     /* It is possible to use cfg80211_inform_bss() instead. */
     bss = cfg80211_inform_bss_data(sta->wdev.wiphy, bss_meta,
@@ -695,6 +646,9 @@ static int vwifi_ndo_stop(struct net_device *dev)
     struct vwifi_vif *vif = ndev_get_vwifi_vif(dev);
     struct vwifi_packet *pkt, *is = NULL;
     list_for_each_entry_safe (pkt, is, &vif->rx_queue, list) {
+#ifdef CONFIG_VWIFI_STANDALONE
+        cancel_delayed_work_sync(&pkt->delay_work);
+#endif
         list_del(&pkt->list);
         kfree(pkt);
     }
@@ -808,6 +762,152 @@ pkt_free:
     kfree(pkt);
 }
 
+#ifdef CONFIG_VWIFI_STANDALONE
+static void vwifi_rx_one_pkt(struct net_device *dev, struct vwifi_packet *pkt)
+{
+    struct vwifi_vif *vif = ndev_get_vwifi_vif(dev);
+    struct sk_buff *skb;
+    struct sk_buff *skb1 = NULL;
+
+    if (mutex_lock_interruptible(&vif->lock))
+        goto pkt_free;
+
+    vif->stats.rx_packets++;
+    vif->stats.rx_bytes += pkt->datalen;
+    vif->active_time = jiffies;
+
+    list_del(&pkt->list); 
+    mutex_unlock(&vif->lock);
+
+    skb = dev_alloc_skb(pkt->datalen + 2);
+    if (!skb) {
+        pr_info("vwifi rx: low on mem - packet dropped\n");
+        vif->stats.rx_dropped++;
+        kfree(pkt);
+        return;
+    }
+    skb_reserve(skb, 2);
+    memcpy(skb_put(skb, pkt->datalen), pkt->data, pkt->datalen);
+    kfree(pkt);
+
+    if (vif->wdev.iftype == NL80211_IFTYPE_AP) {
+        struct ethhdr *eth_hdr = (struct ethhdr *) skb->data;
+        if (is_multicast_ether_addr(eth_hdr->h_dest)) {
+            skb1 = skb_copy(skb, GFP_KERNEL);
+        } else if (!ether_addr_equal(eth_hdr->h_dest, vif->ndev->dev_addr)) {
+            skb1 = skb;
+            skb = NULL;
+        }
+        if (skb1) {
+            pr_info("vwifi: AP %s relay:\n", vif->ndev->name);
+            vwifi_ndo_start_xmit(skb1, vif->ndev);
+        }
+        if (!skb)
+            return;
+    }
+
+    skb->dev = dev;
+    skb->protocol = eth_type_trans(skb, dev);
+    skb->ip_summed = CHECKSUM_UNNECESSARY;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 18, 0)
+    netif_rx_ni(skb);
+#else
+    netif_rx(skb);
+#endif
+    return;
+
+pkt_free:
+    kfree(pkt);
+}
+
+static void vwifi_pkt_delay_routine(struct work_struct *w)
+{
+    struct delayed_work *dwork = to_delayed_work(w);
+    struct vwifi_packet *pkt =
+        container_of(dwork, struct vwifi_packet, delay_work);
+
+    vwifi_rx_one_pkt(pkt->dev, pkt);
+}
+
+static int __vwifi_ndo_start_xmit(struct vwifi_vif *vif,
+                                  struct vwifi_vif *dest_vif,
+                                  struct sk_buff *skb)
+{
+    struct vwifi_packet *pkt = NULL;
+    struct ethhdr *eth_hdr = (struct ethhdr *) skb->data;
+    int datalen;
+    u32 total_delay_us = 0;
+    s8 current_rssi = 0;
+    int err;
+
+    err = vwifi_apply_physics(skb, eth_hdr->h_source, eth_hdr->h_dest, &total_delay_us, &current_rssi);
+    if (err != 0) { 
+        pr_info_ratelimited("vwifi-standalone: [DROP] Packet dropped!\n");
+        return 0;
+    }
+
+    if (vif->wdev.iftype == NL80211_IFTYPE_STATION) {
+        pr_info("vwifi: STA %s (%pM) send packet to AP %s (%pM)\n",
+                vif->ndev->name, eth_hdr->h_source, dest_vif->ndev->name, eth_hdr->h_dest);
+    } else if (vif->wdev.iftype == NL80211_IFTYPE_AP) {
+        pr_info("vwifi: AP %s (%pM) send packet to STA %s (%pM)\n",
+                vif->ndev->name, eth_hdr->h_source, dest_vif->ndev->name, eth_hdr->h_dest);
+    } else if (vif->wdev.iftype == NL80211_IFTYPE_ADHOC) {
+        pr_info("vwifi: IBSS %s (%pM) send packet to IBSS %s (%pM)\n",
+                vif->ndev->name, eth_hdr->h_source, dest_vif->ndev->name, eth_hdr->h_dest);
+    }
+
+    pkt = kmalloc(sizeof(struct vwifi_packet), GFP_KERNEL);
+    if (!pkt) {
+        pr_info("Ran out of memory allocating packet pool\n");
+        return 0; 
+    }
+    datalen = skb->len;
+    memcpy(pkt->data, skb->data, datalen);
+    pkt->datalen = datalen;
+    pkt->dev = dest_vif->ndev;                               
+    INIT_DELAYED_WORK(&pkt->delay_work, vwifi_pkt_delay_routine); 
+
+    if (mutex_lock_interruptible(&dest_vif->lock))
+        goto error_before_rx_queue;
+    list_add_tail(&pkt->list, &dest_vif->rx_queue);
+    mutex_unlock(&dest_vif->lock);
+
+    if (mutex_lock_interruptible(&vif->lock))
+        goto erorr_after_rx_queue;
+    vif->stats.tx_packets++;
+    vif->stats.tx_bytes += datalen;
+    vif->active_time = jiffies;
+    mutex_unlock(&vif->lock);
+
+    if (dest_vif->wdev.iftype == NL80211_IFTYPE_STATION) {
+        pr_info("vwifi: STA %s (%pM) receive packet from AP %s (%pM)\n",
+                dest_vif->ndev->name, eth_hdr->h_dest, vif->ndev->name, eth_hdr->h_source);
+    } else if (dest_vif->wdev.iftype == NL80211_IFTYPE_AP) {
+        pr_info("vwifi: AP %s (%pM) receive packet from STA %s (%pM)\n",
+                dest_vif->ndev->name, eth_hdr->h_dest, vif->ndev->name, eth_hdr->h_source);
+    } else if (dest_vif->wdev.iftype == NL80211_IFTYPE_ADHOC) {
+        pr_info("vwifi: IBSS %s (%pM) receive packet from IBSS %s (%pM)\n",
+                dest_vif->ndev->name, eth_hdr->h_dest, vif->ndev->name, eth_hdr->h_source);
+    }
+
+    if (total_delay_us > 0) {
+        schedule_delayed_work(&pkt->delay_work, usecs_to_jiffies(total_delay_us));
+    } else {
+        vwifi_rx_one_pkt(dest_vif->ndev, pkt);
+    }
+
+    return datalen;
+
+erorr_after_rx_queue:
+    list_del(&pkt->list);
+error_before_rx_queue:
+    kfree(pkt);
+    return 0;
+}
+
+#else
+
 static int __vwifi_ndo_start_xmit(struct vwifi_vif *vif,
                                   struct vwifi_vif *dest_vif,
                                   struct sk_buff *skb)
@@ -882,6 +982,7 @@ error_before_rx_queue:
     kfree(pkt);
     return 0;
 }
+#endif
 
 static netdev_tx_t vwifi_virtio_tx(struct vwifi_vif *vif, struct sk_buff *skb);
 
@@ -1126,7 +1227,7 @@ static void vwifi_connect_routine(struct work_struct *w)
                 return;
 
             /* AP connection part */
-            sinfo = kmalloc(sizeof(struct station_info), GFP_KERNEL);
+            sinfo = kzalloc(sizeof(struct station_info), GFP_KERNEL);
             if (!sinfo)
                 return;
 
@@ -1387,15 +1488,23 @@ static int vwifi_get_station(struct wiphy *wiphy,
         sinfo->connected_time =
             jiffies_to_msecs(jiffies - vif->conn_time) / 1000;
 
-        if (mutex_lock_interruptible(&vif->ap->lock))
-            return -ENONET;
+        /* bss_param describes the *AP's* BSS (beacon interval, DTIM,
+        * short preamble). These are read from the local AP object via
+        * vif->ap. In non-virtio mode the AP is another vwifi_vif in the
+        * same kernel, so vif->ap is valid. In virtio mode the AP lives in
+        * a different VM, so vif->ap is legitimately NULL and we skip the
+        * whole group — we simply don't have these values locally.
+        */
+        if(vif->ap){
+            if (mutex_lock_interruptible(&vif->ap->lock))
+                return -ENONET;
 
-        sinfo->bss_param.beacon_interval =
-            cpu_to_le16(vif->ap->beacon_int / 1024);
-        sinfo->bss_param.dtim_period = 1;
+            sinfo->bss_param.beacon_interval = cpu_to_le16(vif->ap->beacon_int / 1024);
+            sinfo->bss_param.dtim_period = 1;
 
-        mutex_unlock(&vif->ap->lock);
-        sinfo->bss_param.flags |= BSS_PARAM_FLAGS_SHORT_PREAMBLE;
+            mutex_unlock(&vif->ap->lock);
+            sinfo->bss_param.flags |= BSS_PARAM_FLAGS_SHORT_PREAMBLE;
+        }
     }
 
     sinfo->tx_packets = vif->stats.tx_packets;
@@ -1404,7 +1513,8 @@ static int vwifi_get_station(struct wiphy *wiphy,
     sinfo->tx_bytes = vif->stats.tx_bytes;
     sinfo->rx_bytes = vif->stats.rx_bytes;
     /* For CFG80211_SIGNAL_TYPE_MBM, value is expressed in dBm */
-    sinfo->signal = rand_int_smooth(-100, -30, jiffies);
+    sinfo->signal = vwifi_get_rssi_wrapper(vif->ndev->dev_addr, 
+                                                mac);
     sinfo->inactive_time = jiffies_to_msecs(jiffies - vif->active_time);
     /*
      * Using 802.11n (HT) as the PHY, configure as follows:
@@ -1966,6 +2076,9 @@ static int vwifi_delete_interface(struct vwifi_vif *vif)
     /* Stop TX queue, and delete the pending packets */
     netif_stop_queue(vif->ndev);
     list_for_each_entry_safe (pkt, safe, &vif->rx_queue, list) {
+#ifdef CONFIG_VWIFI_STANDALONE
+        cancel_delayed_work_sync(&pkt->delay_work);
+#endif
         list_del(&pkt->list);
         kfree(pkt);
     }
@@ -2252,7 +2365,7 @@ static struct ieee80211_supported_band nf_band_2ghz;
 static struct ieee80211_supported_band nf_band_5ghz;
 
 /* Unregister and free virtual interfaces and wiphy. */
-static void vwifi_free(void)
+static void vwifi_free_interfaces(void)
 {
     struct vwifi_vif *vif = NULL, *safe = NULL;
 
@@ -2264,8 +2377,14 @@ static void vwifi_free(void)
     }
     spin_unlock_bh(&vif_list_lock);
 
-    kfree(vwifi->denylist);
-    kfree(vwifi);
+    
+}
+
+static void vwifi_free_context(void){
+    if(vwifi){
+        kfree(vwifi);
+        vwifi = NULL;
+    }
 }
 
 /* Allocate and register wiphy.
@@ -2843,7 +2962,7 @@ static void vwifi_virtio_mgmt_rx_connect_request(
         if (ether_addr_equal(sta_ent->mac, src))
             return;
 
-    sinfo = kmalloc(sizeof(struct station_info), GFP_KERNEL);
+    sinfo = kzalloc(sizeof(struct station_info), GFP_KERNEL);
     if (!sinfo)
         return;
 
@@ -2928,7 +3047,8 @@ static void vwifi_virtio_mgmt_rx_scan_response(
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0)
         .scan_width = NL80211_BSS_CHAN_WIDTH_20,
 #endif
-        .signal = DBM_TO_MBM(rand_int_smooth(-100, -30, jiffies)),
+        .signal = DBM_TO_MBM(vwifi_get_rssi_wrapper(vif->ndev->dev_addr, 
+                                                src)),
     };
 
     bss = cfg80211_inform_bss_data(
@@ -3085,6 +3205,22 @@ static void vwifi_virtio_rx_switch(struct vwifi_vif *vif, struct sk_buff *skb)
 {
     struct ethhdr *eth = (struct ethhdr *) skb->data;
 
+
+    if (eth->h_proto == htons(ETH_P_VWIFI_SYNC)) {
+        struct vwifi_link_sync_payload *payload = (struct vwifi_link_sync_payload *)(eth + 1);
+        
+        if (payload->cmd == VWIFI_SYNC_CMD_SET) { 
+            vwifi_link_update(&vwifi->link_table, payload->src_mac, payload->dst_mac, 
+                              payload->is_denied, payload->base_rssi,
+                              payload->delay_us, payload->jitter_us, payload->max_rate_kbps);
+        } else if (payload->cmd == VWIFI_SYNC_CMD_DEL) {
+            vwifi_link_delete(&vwifi->link_table, payload->src_mac, payload->dst_mac);
+        }
+        
+        dev_kfree_skb(skb); 
+        return; 
+    }
+
     if (likely(eth_proto_is_802_3(eth->h_proto)))
         vwifi_virtio_data_rx(vif, skb);
     else
@@ -3143,6 +3279,7 @@ static netdev_tx_t vwifi_virtio_tx(struct vwifi_vif *vif, struct sk_buff *skb)
     struct virtio_net_hdr_mrg_rxbuf *hdr =
         (struct virtio_net_hdr_mrg_rxbuf *) skb->cb;
     struct scatterlist sg[2];
+    unsigned int pkt_len = skb->len;
     int err;
     unsigned long flags;
 
@@ -3168,11 +3305,14 @@ static netdev_tx_t vwifi_virtio_tx(struct vwifi_vif *vif, struct sk_buff *skb)
         pr_info("%s: virtqueue_kick fail\n", __func__);
         goto out_free;
     }
+    vif->stats.tx_packets++;
+    vif->stats.tx_bytes += pkt_len;
 
     spin_unlock_irqrestore(&vwifi_virtio_lock, flags);
     return NETDEV_TX_OK;
 
 out_free:
+    vif->stats.tx_dropped++;  
     spin_unlock_irqrestore(&vwifi_virtio_lock, flags);
     dev_kfree_skb(skb);
     return err;
@@ -3367,37 +3507,44 @@ static int __init vwifi_init(void)
     INIT_LIST_HEAD(&vwifi->vif_list);
     INIT_LIST_HEAD(&vwifi->ap_list);
     INIT_LIST_HEAD(&vwifi->ibss_list);
-    vwifi->denylist = kmalloc(sizeof(char) * MAX_DENYLIST_SIZE, GFP_KERNEL);
+    
+    
+    /* medium table */
+    err = rhashtable_init(&vwifi->link_table, &vwifi_rhash_params);
+    if(err){
+        pr_err("vwifi: Failed to initialize link table\n");
+        goto err_free_context;
+    }
+
 
     for (int i = 0; i < station; i++) {
         struct wiphy *wiphy = vwifi_cfg80211_add();
-        if (!wiphy)
-            goto cfg80211_add;
-        if (!vwifi_interface_add(wiphy, i))
-            goto interface_add;
-    }
-
-    nl_sk = netlink_kernel_create(&init_net, NETLINK_USERSOCK, &nl_config);
-    if (!nl_sk) {
-        pr_info("Error creating netlink socket\n");
-        goto cfg80211_add;
+        if (!wiphy){
+            err = -ENOMEM;
+            goto err_free_stations;
+        }
+        if (!vwifi_interface_add(wiphy, i)){
+            err = -ENOMEM;
+            goto err_free_stations;
+    
+        }
     }
 
     err = register_virtio_driver(&virtio_vwifi);
     if (err)
-        goto err_register_virtio_driver;
+        goto err_free_stations;
 
     vwifi->state = VWIFI_READY;
 
     return 0;
 
-err_register_virtio_driver:
-interface_add:
-    /* FIXME: check for resource deallocation */
-cfg80211_add:
-    vwifi_free();
 
-    return -1;
+err_free_stations:
+    vwifi_free_interfaces();
+    rhashtable_free_and_destroy(&vwifi->link_table, vwifi_link_free_cb, NULL);
+err_free_context:
+    vwifi_free_context();
+    return err;
 }
 
 static void __exit vwifi_exit(void)
@@ -3405,8 +3552,10 @@ static void __exit vwifi_exit(void)
     vwifi->state = VWIFI_SHUTDOWN;
 
     unregister_virtio_driver(&virtio_vwifi);
-    vwifi_free();
-    netlink_kernel_release(nl_sk);
+    vwifi_free_interfaces();
+    rhashtable_free_and_destroy(&vwifi->link_table, vwifi_link_free_cb, NULL);
+    vwifi_free_context();
+    pr_info("vwifi: Module exited and resources cleaned up.\n");
 }
 
 module_init(vwifi_init);
