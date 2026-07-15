@@ -5,6 +5,7 @@
     #include <linux/types.h>
     #include <linux/rhashtable.h>
     #include <linux/if_ether.h>
+    #include <linux/etherdevice.h> 
     #include <linux/slab.h>     
     #include <linux/rcupdate.h> 
     #include <linux/ktime.h>
@@ -71,23 +72,26 @@
 
         rcu_read_lock();
         link = rhashtable_lookup_fast(tbl, &key, vwifi_rhash_params);
-        rcu_read_unlock();
 
         if (link) {
             vwifi_link_update_params(link, is_denied, base_rssi, delay_us, jitter_us, max_rate_kbps);
+            rcu_read_unlock();
             return 0;
-        } else {
-            link = kzalloc(sizeof(*link), GFP_ATOMIC);
-            if (!link) return -ENOMEM;
+        } 
 
-            link->key = key;
-            vwifi_link_update_params(link, is_denied, base_rssi, delay_us, jitter_us, max_rate_kbps);
+        rcu_read_unlock();
 
-            if (rhashtable_insert_fast(tbl, &link->node, vwifi_rhash_params)) {
-                kfree(link);
-                return -EEXIST;
-            }
+        link = kzalloc(sizeof(*link), GFP_ATOMIC);
+        if (!link) return -ENOMEM;
+
+        link->key = key;
+        vwifi_link_update_params(link, is_denied, base_rssi, delay_us, jitter_us, max_rate_kbps);
+
+        if (rhashtable_insert_fast(tbl, &link->node, vwifi_rhash_params)) {
+            kfree(link);
+            return -EEXIST;
         }
+
         return 0;
     }
 
@@ -95,17 +99,22 @@
     {
         struct vwifi_link *link;
         struct vwifi_link_key key;
+        int err;
 
         ether_addr_copy(key.src_mac, src_mac);
         ether_addr_copy(key.dst_mac, dst_mac);
 
         rcu_read_lock();
         link = rhashtable_lookup_fast(tbl, &key, vwifi_rhash_params);
+        if (!link) {
+            rcu_read_unlock();
+            return -ENOENT;
+        }
+
+        err = rhashtable_remove_fast(tbl, &link->node, vwifi_rhash_params);
         rcu_read_unlock();
 
-        if (!link) return -ENOENT;
-
-        if (rhashtable_remove_fast(tbl, &link->node, vwifi_rhash_params)) {
+        if (err) {
             return -EBUSY;
         }
 
@@ -113,49 +122,12 @@
         return 0;
     }
 
-    static void vwifi_link_free_cb(void *ptr, void *arg)
+    static inline void vwifi_link_free_cb(void *ptr, void *arg)
     {
         struct vwifi_link *link = ptr;
         kfree(link);
     }
 
-    static inline s32 __sin_s3(s32 x)
-    {
-        const int32_t n = 6, A = 12, p = 10, r = 2 * n - p, s = n + p + 1 - A;
-        x = x << (30 - n);
-        if ((x ^ (x << 1)) < 0)
-            x = (1 << 31) - x;
-        x = x >> (30 - n);
-        return (x * ((3 << p) - ((x * x) >> r))) >> s;
-    }
-
-    static inline s32 rand_int_smooth(s32 low, s32 up, s32 seed)
-    {
-        s32 result = __sin_s3(seed) - SIN_S3_MIN;
-        result = (result * (up - low)) / (SIN_S3_MAX - SIN_S3_MIN);
-        result += low;
-        return result;
-    }
-
-    static inline s32 vwifi_get_current_rssi(struct rhashtable *tbl, const u8 *src_mac, const u8 *dst_mac)
-    {
-        struct vwifi_link *link_info;
-        s32 base_rssi = VWIFI_DEFAULT_RSSI; 
-        bool is_denied = false;
-
-        rcu_read_lock();
-        link_info = vwifi_link_lookup(tbl, src_mac, dst_mac);
-        if (link_info) {
-            base_rssi = link_info->base_rssi;
-            is_denied = link_info->is_denied;
-        }
-        rcu_read_unlock();
-
-        if (is_denied) return VWIFI_IS_DENIED;
-
-        return rand_int_smooth(base_rssi - VWIFI_RSSI_FLUCTUATION, 
-                               base_rssi + VWIFI_RSSI_FLUCTUATION, jiffies);
-    }
 
 
     #define ETH_P_VWIFI_SYNC 0x88B5 
@@ -175,11 +147,15 @@
         u32 jitter_us;
         u32 max_rate_kbps;
     } __packed;
+    
+    struct vwifi_link_sink {
+        void (*update)(struct vwifi_link_sync_payload *payload);
+    };
 
+    /* Implemented by vwifi-phy, resolved at runtime by vwifi via symbol_get() */
+    void vwifi_phy_register_sink(struct vwifi_link_sink *s);
+    void vwifi_phy_unregister_sink(void);
 
-    extern int vwifi_apply_physics(struct sk_buff *skb, const u8 *src_mac, const u8 *dst_mac,
-                               u32 *out_delay_us, s8 *out_rssi);
-    extern s32 vwifi_phy_get_rssi(const u8 *src_mac, const u8 *dst_mac);
 
 #endif 
 
