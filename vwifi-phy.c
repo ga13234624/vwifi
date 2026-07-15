@@ -1,85 +1,69 @@
 #include <net/genetlink.h>
 #include <linux/errno.h>
 #include <linux/rcupdate.h>
-#include <linux/random.h>
-#include <linux/netfilter.h>
-#include <linux/netfilter_bridge.h>
+#include <linux/etherdevice.h>
 #include <linux/netdevice.h>
 #include <linux/skbuff.h>
-#include <linux/workqueue.h>
 #include "vwifi.h"
 
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("National Cheng Kung University, Taiwan");
 MODULE_DESCRIPTION("VWIFI Host Physics & Management Backend");
 
-static const u32 vwifi_per_lut[71] = {
-        0,     0,     0,     0,     0,     0,     0,     0,     0,     0, 
-        0,     0,     0,     0,     0,     0,     0,     0,     0,     0, 
-        0,     0,     0,     0,     0,     0,     0,     0,     0,     0, 
-        0,     0,     0,     0,     0,     0,     0,     0,     0,     0, 
-        0,     0,     0,     0,     0,     0,     0,     1,     5,    17, 
-       58,   179,   511,  1351,  3201,  6291,  9162,  9976,  9999,  9999, 
-    10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 
-    10000, 
-};
 
 static struct rhashtable vwifi_link_table;
 
-struct vwifi_delayed_skb {
-    struct delayed_work dwork;
-    struct sk_buff *skb;
-    struct nf_hook_state state;
-};
+static struct vwifi_link_sink __rcu *vwifi_sink;
 
-static inline u32 calculate_per_from_rssi(s32 current_rssi)
+
+void vwifi_phy_register_sink(struct vwifi_link_sink *s)
 {
-    if (current_rssi >= -30) {
-        return 0;
+    struct rhashtable_iter iter;
+    struct vwifi_link *link;
+
+    rcu_assign_pointer(vwifi_sink, s);
+
+    /* Replay existing links so the new sink starts in sync */
+    rhashtable_walk_enter(&vwifi_link_table, &iter);
+    rhashtable_walk_start(&iter);
+    while ((link = rhashtable_walk_next(&iter)) && !IS_ERR(link)) {
+        struct vwifi_link_sync_payload p = {
+            .cmd = VWIFI_SYNC_CMD_SET,
+            .is_denied = link->is_denied,
+            .base_rssi = link->base_rssi,
+            .delay_us = link->delay_us,
+            .jitter_us = link->jitter_us,
+            .max_rate_kbps = link->max_rate_kbps,
+        };
+        ether_addr_copy(p.src_mac, link->key.src_mac);
+        ether_addr_copy(p.dst_mac, link->key.dst_mac);
+        s->update(&p);
     }
-    
-    if (current_rssi <= -100) {
-        return 10000;
-    }
-    
-    int index = -current_rssi - 30;
-    return vwifi_per_lut[index];
+    rhashtable_walk_stop(&iter);
+    rhashtable_walk_exit(&iter);
+
+    pr_info("vwifi-phy: local sink attached\n");
 }
 
+EXPORT_SYMBOL_GPL(vwifi_phy_register_sink);
 
-
-static inline bool vwifi_should_drop(u32 drop_prob)
+void vwifi_phy_unregister_sink(void)
 {
-    if (drop_prob == 0) {
-        return false;
-    }
-    
-    if (drop_prob >= 10000) {
-        return true;
-    }
-
-    return (get_random_u32() % 10000) < drop_prob;
+    rcu_assign_pointer(vwifi_sink, NULL);
+    synchronize_rcu();
+    pr_info("vwifi-phy: local sink detached\n");
 }
+EXPORT_SYMBOL_GPL(vwifi_phy_unregister_sink);
 
-
-
-
-static inline u32 vwifi_calculate_tx_delay_us(u32 base_delay_us, u32 jitter_us, u32 rate_kbps, unsigned int skb_len) 
+static void vwifi_phy_notify_sink(struct vwifi_link_sync_payload *payload)
 {
-    u32 current_jitter = 0;
-    u64 serialization_delay_us = 0;
+    struct vwifi_link_sink *s;
 
-    if (rate_kbps == 0) {
-        rate_kbps = 1; 
-    }
-
-    if (jitter_us > 0) {
-        current_jitter = get_random_u32() % jitter_us;
-    }
-
-    serialization_delay_us = (skb_len * 8 * 1000) / rate_kbps;
-
-    return base_delay_us + current_jitter + serialization_delay_us;
+    rcu_read_lock();
+    s = rcu_dereference(vwifi_sink);
+    if (s)
+        s->update(payload);
+    rcu_read_unlock();
 }
 
 
@@ -164,6 +148,7 @@ static int vwifi_set_medium_handler(struct sk_buff *skb, struct genl_info *info)
         payload.jitter_us = jitter;
         payload.max_rate_kbps = rate;
 
+        vwifi_phy_notify_sink(&payload);
         vwifi_host_broadcast_sync(&payload);
     }
 
@@ -186,10 +171,11 @@ static int vwifi_fill_link_info(struct sk_buff *skb, struct vwifi_link *link)
 
 static int vwifi_get_medium_doit(struct sk_buff *skb, struct genl_info *info)
 {
-    struct sk_buff *msg;
+    struct sk_buff *msg = NULL;
     struct vwifi_link *link;
-    void *hdr;
+    void *hdr = NULL;
     u8 *src, *dst;
+    int ret;
 
     if (!info->attrs[VWIFI_ATTR_MAC_SRC] || !info->attrs[VWIFI_ATTR_MAC_DST])
         return -EINVAL;
@@ -197,28 +183,44 @@ static int vwifi_get_medium_doit(struct sk_buff *skb, struct genl_info *info)
     src = nla_data(info->attrs[VWIFI_ATTR_MAC_SRC]);
     dst = nla_data(info->attrs[VWIFI_ATTR_MAC_DST]);
 
+    rcu_read_lock();
+
     link = vwifi_link_lookup(&vwifi_link_table, src, dst);
-    if (!link)
-        return -ENOENT;
+    if (!link) {
+        ret = -ENOENT;
+        goto out_unlock;
+    }
 
-    msg = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
-    if (!msg)
-        return -ENOMEM;
+    msg = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_ATOMIC);
+    if (!msg) {
+        ret = -ENOMEM;
+        goto out_unlock;
+    }
 
-    hdr = genlmsg_put(msg, info->snd_portid, info->snd_seq, &vwifi_gnl_family, 0, VWIFI_CMD_GET_MEDIUM);
+    hdr = genlmsg_put(msg, info->snd_portid, info->snd_seq, &vwifi_gnl_family,
+                      0, VWIFI_CMD_GET_MEDIUM);
     if (!hdr) {
-        nlmsg_free(msg);
-        return -EMSGSIZE;
+        ret = -EMSGSIZE;
+        goto out_free_msg;
     }
 
     if (vwifi_fill_link_info(msg, link) < 0) {
-        genlmsg_cancel(msg, hdr);
-        nlmsg_free(msg);
-        return -EMSGSIZE;
+        ret = -EMSGSIZE;
+        goto out_cancel;
     }
+
+    rcu_read_unlock();
 
     genlmsg_end(msg, hdr);
     return genlmsg_reply(msg, info);
+
+out_cancel:
+    genlmsg_cancel(msg, hdr);
+out_free_msg:
+    nlmsg_free(msg);
+out_unlock:
+    rcu_read_unlock();
+    return ret;
 }
 
 static int vwifi_get_medium_dumpit(struct sk_buff *skb, struct netlink_callback *cb)
@@ -272,6 +274,7 @@ static int vwifi_del_medium_handler(struct sk_buff *skb, struct genl_info *info)
         memcpy(payload.src_mac, src, ETH_ALEN);
         memcpy(payload.dst_mac, dst, ETH_ALEN);
 
+        vwifi_phy_notify_sink(&payload);
         vwifi_host_broadcast_sync(&payload);
     }
 
@@ -310,111 +313,6 @@ static struct genl_family vwifi_gnl_family = {
 };
 
 
-int vwifi_apply_physics(struct sk_buff *skb, const u8 *src_mac, const u8 *dst_mac,
-                               u32 *out_delay_us, s8 *out_rssi)
-{
-    struct vwifi_link *link_info;
-    s32 base_rssi = VWIFI_DEFAULT_RSSI;
-    bool is_denied = false;
-    u32 delay_us = VWIFI_DEFAULT_DELAY_US;
-    u32 jitter_us = VWIFI_DEFAULT_JITTER_US;
-    u32 rate_kbps = VWIFI_DEFAULT_RATE_KBPS;
-
-    rcu_read_lock();
-    link_info = vwifi_link_lookup(&vwifi_link_table, src_mac, dst_mac);
-    if (link_info) {
-        is_denied = link_info->is_denied;
-        base_rssi = link_info->base_rssi;
-        delay_us  = link_info->delay_us;
-        jitter_us = link_info->jitter_us;
-        rate_kbps = link_info->max_rate_kbps;
-    }
-    rcu_read_unlock();
-
-    if (is_denied) {
-        return -EPERM; 
-    }
-
-    s32 current_rssi = rand_int_smooth(base_rssi - VWIFI_RSSI_FLUCTUATION, base_rssi + VWIFI_RSSI_FLUCTUATION, jiffies);
-    if (out_rssi) *out_rssi = (s8)current_rssi;
-
-    u32 per = calculate_per_from_rssi(current_rssi);
-    if (vwifi_should_drop(per)) {
-        pr_info_ratelimited("vwifi-host: [DROP] Packet dropped! PER: %u\n", per);
-        return -EFAULT; 
-    }
-
-    if (out_delay_us) {
-        *out_delay_us = vwifi_calculate_tx_delay_us(delay_us, jitter_us, rate_kbps, skb->len);
-    }
-
-    return 0;
-}
-
-static void vwifi_delayed_xmit_work(struct work_struct *work)
-{
-    struct vwifi_delayed_skb *dskb = container_of(work, struct vwifi_delayed_skb, dwork.work);
-
-    dskb->state.okfn(dskb->state.net, dskb->state.sk, dskb->skb);
-    
-    kfree(dskb); 
-}
-
-static int vwifi_host_enqueue_delayed_skb(struct sk_buff *skb, u32 delay_us, const struct nf_hook_state *state)
-{
-    struct vwifi_delayed_skb *dskb;
-
-    dskb = kmalloc(sizeof(*dskb), GFP_ATOMIC);
-    if (!dskb) return -ENOMEM;
-
-    dskb->skb = skb;
-    dskb->state = *state;
-    
-    INIT_DELAYED_WORK(&dskb->dwork, vwifi_delayed_xmit_work);
-
-    schedule_delayed_work(&dskb->dwork, usecs_to_jiffies(delay_us));
-    
-    return 0;
-}
-
-static unsigned int vwifi_packet_hook(void *priv, struct sk_buff *skb, const struct nf_hook_state *state)
-{
-    struct ethhdr *eth;
-    u32 total_delay_us = 0;
-    s8 current_rssi = 0;
-    int err;
-
-    if (!skb || !skb_mac_header_was_set(skb))
-        return NF_ACCEPT;
-
-    eth = eth_hdr(skb);
-    err = vwifi_apply_physics(skb, eth->h_source, eth->h_dest, &total_delay_us, &current_rssi);
-
-    if (err != 0) {
-        return NF_DROP;
-    }
-
-    if (total_delay_us > 0) {
-        if (vwifi_host_enqueue_delayed_skb(skb, total_delay_us, state) == 0) {
-            return NF_STOLEN;
-        } else {
-            pr_err_ratelimited("vwifi-host: [DROP] OOM in delay queue\n");
-            return NF_DROP;
-        }
-    }
-
-    return NF_ACCEPT;
-}
-
-static struct nf_hook_ops vwifi_nf_ops = {
-    .hook     = vwifi_packet_hook,
-    .pf       = NFPROTO_BRIDGE,
-    .hooknum  = NF_BR_POST_ROUTING, 
-    .priority = NF_BR_PRI_FIRST, 
-};
-
-
-
 static int __init vwifi_host_init(void)
 {
     int err;
@@ -432,17 +330,10 @@ static int __init vwifi_host_init(void)
         goto err_rhash;
     }
 
-    err = nf_register_net_hook(&init_net, &vwifi_nf_ops);
-    if (err) {
-        pr_err("vwifi-host: Failed to register netfilter hook\n");
-        goto err_genl;
-    }
 
     pr_info("vwifi-host: Loaded successfully\n");
     return 0;
 
-err_genl:
-    genl_unregister_family(&vwifi_gnl_family);
 err_rhash:
     rhashtable_destroy(&vwifi_link_table);
     return err;
@@ -450,7 +341,6 @@ err_rhash:
 
 static void __exit vwifi_host_exit(void)
 {
-    nf_unregister_net_hook(&init_net, &vwifi_nf_ops);
     
     genl_unregister_family(&vwifi_gnl_family);
     
@@ -462,10 +352,3 @@ static void __exit vwifi_host_exit(void)
 module_init(vwifi_host_init);
 module_exit(vwifi_host_exit);
 
-s32 vwifi_phy_get_rssi(const u8 *src_mac, const u8 *dst_mac)
-{
-    return vwifi_get_current_rssi(&vwifi_link_table,src_mac, dst_mac);
-}
-EXPORT_SYMBOL(vwifi_phy_get_rssi);
-
-EXPORT_SYMBOL(vwifi_apply_physics);
