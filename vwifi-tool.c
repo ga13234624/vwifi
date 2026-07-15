@@ -26,27 +26,6 @@
 #define VWIFI_STATUS_FILE "/sys/module/vwifi/initstate"
 
 
-/* The function aims to check the status of vwifi kernel module */
-bool vwifi_status_check()
-{
-    FILE *fp = fopen(VWIFI_STATUS_FILE, "r");
-    if (!fp) {
-        printf("vwifi status : not loaded\n");
-        return false;
-    }
-
-    char read_buf[LINE_LENGTH];
-    fgets(read_buf, LINE_LENGTH, fp);
-    read_buf[strcspn(read_buf, "\n")] =
-        0; /* Remove newline character from string */
-    if (!strcmp("live", read_buf))
-        printf("vwifi status : live\n");
-    else {
-        printf("vwifi status : %s\n", read_buf);
-        return false;
-    }
-    return true;
-}
 
 /* Check if command line options are specified */
 bool opt_set(int d, int s, int c)
@@ -176,7 +155,10 @@ static int send_medium_netlink_msg(int nl_cmd, bool is_dump, uint8_t *src_mac, u
     if(genl_connect(socket) < 0) goto out_free_socket;
 
     family_id = genl_ctrl_resolve(socket, "VWIFI");
-    if(family_id < 0) goto out_free_socket;
+    if (family_id < 0) {
+        fprintf(stderr, "genl_ctrl_resolve failed: %s\n", nl_geterror(family_id));
+        goto out_free_socket;
+    }
 
     msg = nlmsg_alloc();
     if(!msg) goto out_free_socket;
@@ -195,8 +177,7 @@ static int send_medium_netlink_msg(int nl_cmd, bool is_dump, uint8_t *src_mac, u
         nla_put_u32(msg, VWIFI_ATTR_JITTER_US, jitter_us);
         nla_put_u32(msg, VWIFI_ATTR_MAX_RATE, max_rate);
     }
-    if (is_dump || nl_cmd == VWIFI_CMD_GET_MEDIUM) {
-    // if (nl_cmd == VWIFI_CMD_GET_MEDIUM) { 檢查是否可行 不用IS_DUMP
+    if (nl_cmd == VWIFI_CMD_GET_MEDIUM) {
         nl_socket_modify_cb(socket, NL_CB_VALID, NL_CB_CUSTOM, vwifi_dump_callback, NULL);
         nl_send_auto(socket, msg);
         nl_recvmsgs_default(socket); 
@@ -214,7 +195,7 @@ static int send_medium_netlink_msg(int nl_cmd, bool is_dump, uint8_t *src_mac, u
 
 out_free_socket:
     if (socket) nl_socket_free(socket);
-    return ret;
+    return -1;
 
 }
 
@@ -413,10 +394,6 @@ int main(int argc, char *argv[])
         return 0;
     }
 
-    // if (!vwifi_status_check()){
-    //     fprintf(stderr, "Error: vwifi module not found. Did you forget to insmod?\n");
-    //     exit(1);
-    // }
         
     return do_medium_cmd(argc - 2, argv + 2);
 }
